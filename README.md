@@ -13,7 +13,9 @@ minutes.
 1. Makes its own WireGuard key and preshared key, and keeps them in its volume.
 2. Sends the **public** key and the preshared key to ProxyLink once, using the link.
 3. Brings up a WireGuard tunnel to ProxyLink.
-4. Forwards traffic from the tunnel **only** to the network you entered in ProxyLink.
+4. Forwards traffic from the tunnel **only** to the network written in the Compose file as
+   `PROXYLINK_LAN`. ProxyLink's answer is checked against that line: an answer naming any other
+   network is refused, so what the container may reach is something you can read.
 
 ## What it does not do
 
@@ -24,8 +26,9 @@ minutes.
 
 ## What it needs
 
-- `cap_add: NET_ADMIN` and `sysctls: net.ipv4.ip_forward=1` (both are in the Compose file).
-- A host kernel with WireGuard (Linux 5.6 or later; TrueNAS SCALE has it).
+- `cap_add: NET_ADMIN` and `NET_RAW` (every other capability is dropped) and
+  `sysctls: net.ipv4.ip_forward=1`. All of it is in the Compose file.
+- A host kernel with WireGuard (Linux 5.6 or later) and the iptables NETMAP target.
 - A volume for `/data`.
 
 ## Limits
@@ -34,6 +37,8 @@ minutes.
 - No Wake-on-LAN and nothing else that needs a broadcast: the container is on its own Docker
   network, not on your LAN.
 - TrueNAS CORE has no Docker. Use your router as the gateway there.
+- Through the gateway, ProxyLink can reach every address in that network, the Docker host's
+  own LAN address included. It cannot reach the Docker networks on the host or the internet.
 
 ## Removing it
 
@@ -52,6 +57,7 @@ cosign verify ghcr.io/proxylinkadmin/proxylink-gateway@sha256:<digest> \
 
 ## Messages
 
-The container says `ProxyLink: OK` when the tunnel is up. If something is wrong that a
-restart cannot fix, it says what once, reports itself unhealthy and waits; read it with
-`docker logs proxylink-gateway`.
+The container says `ProxyLink: ready` when its firewall and tunnel are set, and
+`ProxyLink: OK. Connected to ProxyLink.` after the first answer from ProxyLink. If something is
+wrong that a restart cannot fix, it says what once, takes the tunnel down, reports itself
+unhealthy and waits; read it with `docker logs proxylink-gateway`.

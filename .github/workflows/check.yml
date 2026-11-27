@@ -28,11 +28,51 @@ jobs:
           push: false
           load: true
           tags: proxylink-gateway:check
-      - name: The image starts, refuses a bad link, and waits instead of exiting
+      - name: A bad link is refused with a sentence, and the container waits instead of exiting
         run: |
-          docker run -d --name t --cap-add NET_ADMIN --sysctl net.ipv4.ip_forward=1 -e PROXYLINK_URL=http://not-https.example/x proxylink-gateway:check
+          docker run -d --name bad --read-only --tmpfs /run --tmpfs /tmp --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW \
+            --security-opt no-new-privileges:true --sysctl net.ipv4.ip_forward=1 \
+            -e PROXYLINK_LAN=192.168.50.0/24 -e PROXYLINK_URL=http://not-https.example/x proxylink-gateway:check
           sleep 5
-          docker logs t
-          docker logs t 2>&1 | grep -q "PROXYLINK_URL is missing or is not a ProxyLink link"
-          [ "$(docker inspect -f '{{.State.Running}}' t)" = "true" ]
-          docker rm -f t
+          docker logs bad
+          docker logs bad 2>&1 | grep -q "PROXYLINK_URL is missing or is not a ProxyLink link"
+          [ "$(docker inspect -f '{{.State.Running}}' bad)" = "true" ]
+          timeout 5 docker stop bad
+          docker rm -f bad
+      - name: With stored settings it sets the firewall and the tunnel, under the real Compose flags
+        run: |
+          sudo modprobe wireguard || true
+          mkdir -p data
+          docker run --rm --entrypoint sh proxylink-gateway:check -c 'wg genkey' > data/private.key
+          docker run --rm --entrypoint sh proxylink-gateway:check -c 'wg genpsk' > data/preshared.key
+          SERVER=$(docker run --rm --entrypoint sh proxylink-gateway:check -c 'wg genkey | wg pubkey')
+          printf 'VPN_IP=10.100.9.9\nSERVER_KEY=%s\nENDPOINT=vpn.invalid:51820\nALLOWED=10.100.0.0/16\nLAN=192.168.50.0/24\nASSIGNED=10.130.7.0/24\n' "$SERVER" > data/enrolled.env
+          sudo chown -R root:root data && sudo chmod 600 data/*
+          docker run -d --name gw --read-only --tmpfs /run --tmpfs /tmp --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW \
+            --security-opt no-new-privileges:true --sysctl net.ipv4.ip_forward=1 -v "$PWD/data:/data" \
+            -e PROXYLINK_LAN=192.168.50.0/24 proxylink-gateway:check
+          sleep 6
+          docker logs gw
+          docker logs gw 2>&1 | grep -q "forwards to 192.168.50.0/24 only"
+          docker exec gw iptables -S
+          docker exec gw iptables -t nat -S
+          docker exec gw iptables -S FORWARD | grep -q -- '-P FORWARD DROP'
+          docker exec gw iptables -S PROXYLINK-FWD | grep -q -- '-i wg0 -o eth0 -d 192.168.50.0/24 -j ACCEPT'
+          docker exec gw iptables -t nat -S PROXYLINK-PRE | grep -q -- '-d 10.130.7.0/24 -i wg0 -j NETMAP --to 192.168.50.0/24'
+          docker exec gw wg show wg0 | grep -q 'allowed ips: 10.100.0.0/16'
+          # Docker's own DNS for this container still answers after our rules went in.
+          docker exec gw sh -c 'getent hosts github.com >/dev/null'
+          # No private or preshared key in the log.
+          ! docker logs gw 2>&1 | grep -F -q "$(sudo cat data/private.key)"
+          timeout 5 docker stop gw
+      - name: An answer naming another network than the Compose file is refused
+        run: |
+          docker rm -f gw 2>/dev/null || true
+          docker run -d --name wide --read-only --tmpfs /run --tmpfs /tmp --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW \
+            --security-opt no-new-privileges:true --sysctl net.ipv4.ip_forward=1 -v "$PWD/data:/data" \
+            -e PROXYLINK_LAN=192.168.60.0/24 proxylink-gateway:check
+          sleep 4
+          docker logs wide
+          docker logs wide 2>&1 | grep -q "this gateway was started for 192.168.60.0/24"
+          ! docker exec wide ip link show wg0 2>/dev/null
+          docker rm -f wide
