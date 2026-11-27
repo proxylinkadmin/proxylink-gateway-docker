@@ -57,7 +57,9 @@ jobs:
           docker exec gw iptables -S
           docker exec gw iptables -t nat -S
           docker exec gw iptables -S FORWARD | grep -q -- '-P FORWARD DROP'
-          docker exec gw iptables -S PROXYLINK-FWD | grep -q -- '-i wg0 -o eth0 -d 192.168.50.0/24 -j ACCEPT'
+          docker exec gw iptables -S PROXYLINK-FWD | grep -q -- '-d 192.168.50.0/24 -i wg0 -o eth0 -j ACCEPT'
+          docker exec gw iptables -S PROXYLINK-FWD | tail -n 1 | grep -q -- '-A PROXYLINK-FWD -j DROP'
+          [ "$(docker exec gw iptables -S PROXYLINK-FWD | grep -c -- '-j ACCEPT')" = "2" ]
           docker exec gw iptables -t nat -S PROXYLINK-PRE | grep -q -- '-d 10.130.7.0/24 -i wg0 -j NETMAP --to 192.168.50.0/24'
           docker exec gw wg show wg0 | grep -q 'allowed ips: 10.100.0.0/16'
           # Docker's own DNS for this container still answers after our rules went in.
