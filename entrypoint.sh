@@ -105,7 +105,7 @@ if [ ! -s "$DATA/enrolled.env" ]; then
         case "$code" in
             200|201) break ;;
             403|404|409|410|422)
-                idle "ProxyLink refused this link (${code}): ${why:-no reason given}. Create a new link on the Devices page, then start again with an empty volume (docker compose down -v)."
+                idle "ProxyLink refused this link (${code}): ${why:-no reason given}. With a new link from the Devices page, start again with an empty volume (docker compose down -v)."
                 ;;
             000)
                 log "could not reach ProxyLink yet: $(head -n 1 "$RUN/enrol.err" 2>/dev/null | tr -cd '[:alnum:] .,:()_-' | cut -c1-120). Trying again in ${wait_s}s"
