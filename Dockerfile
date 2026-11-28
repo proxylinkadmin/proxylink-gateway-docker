@@ -4,6 +4,10 @@ FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5
 
 RUN apk add --no-cache wireguard-tools-wg iptables iproute2 curl
 
+# The version is sent to ProxyLink when the gateway enrols, so a release can be told from another.
+ARG VERSION=dev
+ENV PROXYLINK_GATEWAY_VERSION=$VERSION
+
 COPY entrypoint.sh healthcheck.sh /usr/local/bin/
 
 VOLUME /data

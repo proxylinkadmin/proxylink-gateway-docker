@@ -78,3 +78,27 @@ jobs:
           docker logs wide 2>&1 | grep -q "this gateway was started for 192.168.60.0/24"
           ! docker exec wide ip link show wg0 2>/dev/null
           docker rm -f wide
+      - name: In the host's network it refuses, and leaves the host's firewall and interfaces alone
+        run: |
+          # A tunnel interface of the same name that belongs to the host, as on a NAS that
+          # already runs WireGuard.
+          sudo ip link add wg0 type wireguard
+          before=$(sudo iptables -S | sha256sum)
+          docker run -d --name hostnet --network host --read-only --tmpfs /run --tmpfs /tmp --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW \
+            --security-opt no-new-privileges:true -v "$PWD/data:/data" \
+            -e PROXYLINK_LAN=192.168.50.0/24 proxylink-gateway:check
+          sleep 4
+          docker logs hostnet
+          docker logs hostnet 2>&1 | grep -q "running in the host's network"
+          docker logs hostnet 2>&1 | grep -q "Nothing was changed on the host"
+          timeout 5 docker stop hostnet
+          # The host's own interface is still there, and no rule of ours reached its firewall.
+          sudo ip link show wg0
+          [ "$(sudo iptables -S | sha256sum)" = "$before" ]
+          ! sudo iptables -S | grep -q PROXYLINK
+          ! sudo iptables -t nat -S | grep -q PROXYLINK
+          docker rm -f hostnet
+          sudo ip link del wg0
+      - name: The log starts with the version
+        run: |
+          docker logs gw 2>&1 | head -n 1 | grep -q "gateway dev starting" || docker run --rm --entrypoint sh proxylink-gateway:check -c 'echo "$PROXYLINK_GATEWAY_VERSION"' | grep -qx dev

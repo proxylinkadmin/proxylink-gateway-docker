@@ -22,7 +22,11 @@ minutes.
 - It runs no commands sent by ProxyLink or anyone else. There is no agent in this image.
 - It does not need, and the Compose file does not give it, access to the host's disks, the
   Docker socket, the host's network namespace, or `privileged`.
-- It does not update itself.
+- It does not update itself. A newer release is installed by replacing the `image:` line in
+  the Compose file and starting it again; the volume keeps the key, so the gateway stays the
+  same one. Its log starts with the version it runs.
+- It does not run in the host's network. With `network_mode: host` it would be setting the
+  host's own firewall, so it refuses to start there and changes nothing.
 
 ## What it needs
 
@@ -37,8 +41,14 @@ minutes.
 - No Wake-on-LAN and nothing else that needs a broadcast: the container is on its own Docker
   network, not on your LAN.
 - TrueNAS CORE has no Docker. Use your router as the gateway there.
-- Through the gateway, ProxyLink can reach every address in that network, the Docker host's
-  own LAN address included. It cannot reach the Docker networks on the host or the internet.
+- Through the gateway, ProxyLink can reach every address in that network. That includes the
+  Docker host's own LAN address, and so whatever the host serves there: its web interface,
+  file shares, and ports published by other containers. Who may open what is decided in
+  ProxyLink, per person and per device.
+- Devices on your network see those connections as coming from the Docker host. A service
+  that trusts "this host" or "local containers" by address therefore also trusts connections
+  made through ProxyLink.
+- The container's rules do not forward to the Docker network it sits on, or to the internet.
 
 ## Removing it
 

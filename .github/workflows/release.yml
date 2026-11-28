@@ -1,6 +1,12 @@
-# Builds and publishes the image when a version tag is pushed, and only after a person
-# approves the run (the "release" environment has a required reviewer). So a tag alone, or
-# a stolen token that can push one, publishes nothing.
+# Builds and publishes the image when a version tag is pushed, after a person approves the
+# run (the "release" environment has a required reviewer).
+#
+# What this file can and cannot promise: the workflow that runs is the one in the TAGGED
+# commit, so the approval and the "tag is on main" check below protect against a tag pushed
+# by mistake or by a token that can only push tags. They do not protect against someone who
+# can change workflow files. That is settled outside this file: no stored token may write
+# workflows here, version tags can be created only through a ruleset with no bypass, and
+# main is protected.
 name: release
 
 on:
@@ -39,6 +45,8 @@ jobs:
         uses: docker/build-push-action@471d1dc4e07e5cdedd4c2171150001c434f0b7a4 # v6.15.0
         with:
           context: .
+          build-args: |
+            VERSION=${{ github.ref_name }}
           platforms: linux/amd64,linux/arm64
           push: true
           provenance: mode=max

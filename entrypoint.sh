@@ -29,20 +29,45 @@ VPN_NET=10.100.0.0/16
 
 log() { printf 'ProxyLink: %s\n' "$*"; }
 
+# The tunnel interface is removed only when THIS run made it (the marker says so). An
+# interface of that name that was already there is somebody else's and is never touched.
+drop_tunnel() { [ -f "$RUN/made-tunnel" ] && ip link del "$WG" 2>/dev/null; rm -f "$RUN/made-tunnel" 2>/dev/null; return 0; }
+
 # `docker stop` must end this promptly at every stage, also while waiting or retrying.
-trap 'ip link del "$WG" 2>/dev/null; exit 0' TERM INT
+trap 'drop_tunnel; exit 0' TERM INT
 nap() { sleep "$1" & wait $!; }
 
 # Say it once, take the tunnel down, become unhealthy, and wait to be fixed.
 idle() {
     log "$1"
-    ip link del "$WG" 2>/dev/null || true
+    drop_tunnel
     mkdir -p "$RUN" 2>/dev/null && printf '%s\n' "$1" > "$RUN/error" 2>/dev/null || true
     while :; do nap 3600; done
 }
 
 mkdir -p "$RUN" 2>/dev/null || idle "/run is not writable. Keep 'tmpfs: /run' from the Compose file."
-rm -f "$RUN/error"
+rm -f "$RUN/error" "$RUN/made-tunnel"
+
+log "gateway ${PROXYLINK_GATEWAY_VERSION:-dev} starting"
+
+# ── 0. This must be the container's OWN network, never the host's ────────────────────────
+# Everything below sets firewall rules and a tunnel interface in the network it runs in. In
+# the host's network (network_mode: host) that would be the host's firewall and could cut
+# every other container off, so it is refused before anything is touched. Signs of a host:
+# a real network card, Docker's own bridges, or a tunnel interface that already exists.
+for path in /sys/class/net/*; do
+    name=${path##*/}
+    case "$name" in
+        docker0|br-*|veth*|virbr*|cni*)
+            idle "this container is running in the host's network (it sees '$name'). It must run in its own network, as in the Compose file from ProxyLink: remove 'network_mode: host'. Nothing was changed on the host." ;;
+    esac
+    if [ -e "$path/device" ]; then
+        idle "this container is running in the host's network (it sees the network card '$name'). It must run in its own network, as in the Compose file from ProxyLink: remove 'network_mode: host'. Nothing was changed on the host."
+    fi
+    if [ "$name" = "$WG" ]; then
+        idle "an interface named $WG already exists here and this container did not make it, so it will not touch it. Run the container in its own network, as in the Compose file from ProxyLink."
+    fi
+done
 
 # An IPv4 address: four numbers 0-255, no leading zeros (tools disagree about what 010 means).
 is_ipv4() {
@@ -100,6 +125,7 @@ if [ ! -s "$DATA/enrolled.env" ]; then
                 "$(printf '%s' "$PUBLIC_KEY" | sed 's/+/%2B/g; s/\//%2F/g; s/=/%3D/g')" \
                 "$(printf '%s' "$PRESHARED_KEY" | sed 's/+/%2B/g; s/\//%2F/g; s/=/%3D/g')" \
             | curl --proto '=https' --tlsv1.2 -sS --max-time 25 --max-filesize 4096 \
+                -A "proxylink-gateway/${PROXYLINK_GATEWAY_VERSION:-dev}" \
                 -o "$RUN/enrol.out" -w '%{http_code}' --data-binary @- --url "$URL/enrol" 2> "$RUN/enrol.err") || code=000
         why=$(sed -n 's/^error=//p' "$RUN/enrol.out" 2>/dev/null | head -n 1 | tr -cd '[:alnum:] ,;()_-' | cut -c1-160)
         case "$code" in
@@ -198,8 +224,7 @@ chain PROXYLINK-POST POSTROUTING nat
 fw -t nat -A PROXYLINK-POST -o "$OUT_IF" -d "$LAN" -j MASQUERADE
 
 # ── 5. The tunnel ────────────────────────────────────────────────────────────────────────
-ip link del "$WG" 2>/dev/null || true
-ip link add "$WG" type wireguard 2>"$RUN/wg.err" \
+ip link add "$WG" type wireguard 2>"$RUN/wg.err" && : > "$RUN/made-tunnel" \
     || idle "this host's kernel has no WireGuard, or the container may not use it (it needs cap_add: NET_ADMIN). $(head -n 1 "$RUN/wg.err" 2>/dev/null | tr -cd '[:alnum:] .,:()_-' | cut -c1-120)"
 # Keys are read from their files; no address is given yet, so nothing here depends on DNS.
 wg set "$WG" private-key "$DATA/private.key" peer "$SERVER_KEY" preshared-key "$DATA/preshared.key" \
