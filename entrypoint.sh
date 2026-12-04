@@ -284,8 +284,10 @@ ask() {
     wait $! || true
     ASK_CODE=$(cat "$RUN/poll.code" 2>/dev/null || true)
     [ "$ASK_CODE" = "200" ] || return 1
-    grep -qx 'proxylink-networks=1' "$RUN/poll.out" 2>/dev/null || return 1
-    line=$(grep -Ex 'networks=[0-9./>]+( [0-9./>]+){0,31}' "$RUN/poll.out" 2>/dev/null | head -n 1) || return 1
+    # Only the first 4 KB are read at all, whatever arrived.
+    head -c 4096 "$RUN/poll.out" > "$RUN/poll.head" 2>/dev/null || return 1
+    grep -qx 'proxylink-networks=1' "$RUN/poll.head" 2>/dev/null || return 1
+    line=$(grep -Ex 'networks=[0-9./>]+( [0-9./>]+){0,31}' "$RUN/poll.head" 2>/dev/null | head -n 1) || return 1
     line=${line#networks=}
     [ "${line%% *}" = "$LAN>$ASSIGNED" ] || return 1
     printf '%s\n' "$line" > "$RUN/want"
@@ -450,6 +452,8 @@ while :; do
             if [ "${changed:-0}" = "1" ]; then changed=0; ask 15 || true; fi
         elif [ "${ASK_CODE:-}" = "404" ] || [ "${ASK_CODE:-}" = "429" ]; then
             # Not known there (removed in ProxyLink?) or asked too often: ask again in ten minutes.
+            [ "${told_wait:-}" = "$ASK_CODE" ] || log "ProxyLink answered ${ASK_CODE} to the question about networks (404: this gateway is not known there, was it removed? 429: asked too often). Keeping the networks it has; asking again every ten minutes."
+            told_wait=$ASK_CODE
             wait_rounds=10
         fi
     fi
