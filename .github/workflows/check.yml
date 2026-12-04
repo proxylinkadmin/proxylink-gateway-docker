@@ -47,6 +47,8 @@ jobs:
           docker run --rm --entrypoint sh proxylink-gateway:check -c 'wg genpsk' > data/preshared.key
           SERVER=$(docker run --rm --entrypoint sh proxylink-gateway:check -c 'wg genkey | wg pubkey')
           printf 'VPN_IP=10.100.9.9\nSERVER_KEY=%s\nENDPOINT=vpn.invalid:51820\nALLOWED=10.100.0.0/16\nLAN=192.168.50.0/24\nASSIGNED=10.130.7.0/24\n' "$SERVER" > data/enrolled.env
+          # A list as the agent would have saved it: one good network, and four it must refuse.
+          printf '192.168.50.0/24 10.130.7.0/24\n192.168.77.0/24 10.130.8.0/24\n8.8.8.0/24 10.130.9.0/24\n10.100.5.0/24 10.130.10.0/24\n192.168.77.128/25 10.130.11.0/25\n192.168.0.0/16 10.131.0.0/16\n' > data/networks.env
           sudo chown -R root:root data && sudo chmod 600 data/*
           docker run -d --name gw --read-only --tmpfs /run --tmpfs /tmp --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW \
             --security-opt no-new-privileges:true --sysctl net.ipv4.ip_forward=1 -v "$PWD/data:/data" \
@@ -59,7 +61,12 @@ jobs:
           docker exec gw iptables -S FORWARD | grep -q -- '-P FORWARD DROP'
           docker exec gw iptables -S PROXYLINK-FWD | grep -q -- '-d 192.168.50.0/24 -i wg0 -o eth0 -j ACCEPT'
           docker exec gw iptables -S PROXYLINK-FWD | tail -n 1 | grep -q -- '-A PROXYLINK-FWD -j DROP'
-          [ "$(docker exec gw iptables -S PROXYLINK-FWD | grep -c -- '-j ACCEPT')" = "2" ]
+          # One network: to it, replies from it, and error messages about those connections.
+          [ "$(docker exec gw iptables -S PROXYLINK-FWD | grep -c -- '-j ACCEPT')" = "3" ]
+          docker exec gw iptables -S PROXYLINK-FWD | grep -q -- '-s 192.168.50.0/24 -i eth0 -o wg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT'
+          # Without the agent line a saved list of networks is ignored.
+          docker logs gw 2>&1 | grep -q "forwards to 192.168.50.0/24 only; connecting"
+          ! docker exec gw iptables -S PROXYLINK-FWD | grep -q '192.168.77.0/24'
           docker exec gw iptables -t nat -S PROXYLINK-PRE | grep -q -- '-d 10.130.7.0/24 -i wg0 -j NETMAP --to 192.168.50.0/24'
           docker exec gw wg show wg0 | grep -q 'allowed ips: 10.100.0.0/16'
           # Docker's own DNS for this container still answers after our rules went in.
@@ -67,6 +74,32 @@ jobs:
           # No private or preshared key in the log.
           ! docker logs gw 2>&1 | grep -F -q "$(sudo cat data/private.key)"
           timeout 5 docker stop gw
+      - name: With the agent line and ProxyLink out of reach it starts with the saved networks, checked again
+        run: |
+          docker rm -f gw 2>/dev/null || true
+          docker run -d --name agent --read-only --tmpfs /run --tmpfs /tmp --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW \
+            --security-opt no-new-privileges:true --sysctl net.ipv4.ip_forward=1 -v "$PWD/data:/data" \
+            -e PROXYLINK_LAN=192.168.50.0/24 -e PROXYLINK_AGENT=on \
+            -e PROXYLINK_URL=https://vpn.invalid/deploy-docker/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa proxylink-gateway:check
+          sleep 16
+          docker logs agent
+          docker logs agent 2>&1 | grep -q "starting with the networks this gateway carried last time"
+          docker logs agent 2>&1 | grep -q "forwards to 192.168.50.0/24, 192.168.77.0/24 only"
+          docker exec agent iptables -S PROXYLINK-FWD
+          docker exec agent iptables -t nat -S
+          # Two networks: to each, replies from each, one rule for error messages. Nothing else.
+          [ "$(docker exec agent iptables -S PROXYLINK-FWD | grep -c -- '-j ACCEPT')" = "5" ]
+          docker exec agent iptables -S PROXYLINK-FWD | tail -n 1 | grep -q -- '-A PROXYLINK-FWD -j DROP'
+          docker exec agent iptables -t nat -S PROXYLINK-PRE | grep -q -- '-d 10.130.8.0/24 -i wg0 -j NETMAP --to 192.168.77.0/24'
+          docker exec agent iptables -t nat -S PROXYLINK-POST | grep -q -- '-d 192.168.77.0/24 -o eth0 -j MASQUERADE'
+          for never in 8.8.8.0 10.100.5.0 192.168.77.128 192.168.0.0/16; do
+            ! docker exec agent iptables -S | grep -q -- "$never"
+            ! docker exec agent iptables -t nat -S | grep -q -- "$never"
+          done
+          # The bearer is derived, never the key; neither is in the log.
+          ! docker logs agent 2>&1 | grep -F -q "$(sudo cat data/preshared.key)"
+          timeout 5 docker stop agent
+          docker rm -f agent
       - name: An answer naming another network than the Compose file is refused
         run: |
           docker rm -f gw 2>/dev/null || true
