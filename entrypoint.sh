@@ -5,16 +5,24 @@
 #   1. makes its own WireGuard key and preshared key (kept in /data; the PUBLIC key and the
 #      preshared key are sent once to ProxyLink, the private key never leaves);
 #   2. enrols with the one-time link in PROXYLINK_URL and stores the answer in /data;
-#   3. sets a firewall that forwards ONLY to the network named in PROXYLINK_LAN;
+#   3. sets a firewall that forwards ONLY to the networks it carries: the one named in
+#      PROXYLINK_LAN, and, when PROXYLINK_AGENT is "on", the ones you added on this
+#      gateway's page in ProxyLink;
 #   4. brings the tunnel up and stays up, telling WireGuard ProxyLink's address again
 #      whenever the tunnel is quiet (so a slow start or a moved address heals by itself).
 #
-# It runs no commands sent by anyone. There is no agent in this image.
+# It runs no commands sent by anyone, with the agent or without it.
 #
-# ProxyLink's answer is treated as input from a stranger: the network it names must be the
-# one written in PROXYLINK_LAN (which you can read in the Compose file), a private range,
-# and the same size as the range ProxyLink maps onto it. So a wrong or hostile answer cannot
-# widen what this container forwards to.
+# The agent (PROXYLINK_AGENT: "on" in the Compose file) is ONE question, asked once a minute:
+# "which networks do I carry?". The answer is a list of ranges. Each one is checked here
+# before a rule is made for it: a private network, /20 or smaller, not ProxyLink's own
+# ranges, not a Docker network this container sits on, not overlapping another, at most
+# eight. Without that line nothing is asked after enrolling and the list is ignored.
+#
+# ProxyLink's answers are treated as input from a stranger. The FIRST network must always be
+# the one written in PROXYLINK_LAN (which you can read in the Compose file), mapped as it
+# was when this gateway enrolled. With the agent on, what bounds the other networks is the
+# checks above and what this host can route to; with it off, there are no other networks.
 #
 # When something is wrong that a restart cannot fix it says so ONCE, takes the tunnel down,
 # marks itself unhealthy and waits. It does not exit: with `restart: unless-stopped` an exit
@@ -127,7 +135,9 @@ if [ ! -s "$DATA/enrolled.env" ]; then
             | curl --proto '=https' --tlsv1.2 -sS --max-time 25 --max-filesize 4096 \
                 -A "proxylink-gateway/${PROXYLINK_GATEWAY_VERSION:-dev}" \
                 -o "$RUN/enrol.out" -w '%{http_code}' --data-binary @- --url "$URL/enrol" 2> "$RUN/enrol.err") || code=000
-        why=$(sed -n 's/^error=//p' "$RUN/enrol.out" 2>/dev/null | head -n 1 | tr -cd '[:alnum:] ,;()_-' | cut -c1-160)
+        # ProxyLink's sentence, with nothing in it that could read as an address: no dots. A
+        # full stop between two sentences becomes "; " first, or they ran together in the log.
+        why=$(sed -n 's/^error=//p' "$RUN/enrol.out" 2>/dev/null | head -n 1 | sed 's/\. \{1,\}/; /g; s/\.$//' | tr -cd '[:alnum:] ,;()_-' | cut -c1-160)
         case "$code" in
             200|201) break ;;
             403|404|409|410|422)
@@ -196,34 +206,176 @@ for net in $LOCAL_NETS; do
     fi
 done
 
-# ── 4. The firewall, BEFORE the tunnel exists ────────────────────────────────────────────
+# ── 4. Which networks ────────────────────────────────────────────────────────────────────
+# One line per network in $RUN/nets: "real mapped". The first is always the one this gateway
+# enrolled with. The others exist only with the agent on.
+AGENT=off
+[ "${PROXYLINK_AGENT:-}" = "on" ] && AGENT=on
+MAX_NETS=8
+POLL_URL=
+if [ "$AGENT" = "on" ]; then
+    # Asked of the same host the link named, and of nothing else. Checked on every start.
+    URL=${PROXYLINK_URL:-}
+    if one_line "$URL" && printf '%s\n' "$URL" | grep -Eqx 'https://[A-Za-z0-9.-]+/deploy-docker/[A-Za-z0-9]{48}'; then
+        POLL_URL="${URL%/deploy-docker/*}/docker-gateway/networks"
+        # The bearer is derived from the preshared key; the key itself is never sent again.
+        printf 'Authorization: Bearer %s\n' "$(printf 'proxylink-gateway-agent-v1:%s' "$PRESHARED_KEY" | sha256sum | cut -c1-64)" > "$RUN/auth"
+    else
+        AGENT=off
+        log "PROXYLINK_URL is missing or is not a ProxyLink link, so the agent stays off: this gateway carries $LAN only."
+    fi
+fi
+
+in_net() { overlap "$1" "$2"; }
+
+# Why a pair may not be carried: prints a code, or nothing when it may. $3 = the pairs
+# accepted so far, as lines "real mapped".
+why_not() {
+    wn_real=$1; wn_map=$2
+    is_net "$wn_real" 0 32 && is_net "$wn_map" 0 32 || { echo shape; return 0; }
+    is_private "$wn_real" || { echo not-private; return 0; }
+    # ProxyLink's own ranges are private too, and are never somebody's network.
+    if in_net "$wn_real" 10.100.0.0/16 || in_net "$wn_real" 10.128.0.0/9; then echo reserved; return 0; fi
+    is_net "$wn_real" 20 30 || { echo size; return 0; }
+    [ "${wn_map#*/}" = "${wn_real#*/}" ] && printf '%s\n' "${wn_map%/*}" | awk -F. '!($1 == 10 && $2 >= 128) { exit 1 }' || { echo mapped; return 0; }
+    for wn_net in $LOCAL_NETS; do
+        if overlap "$wn_real" "$wn_net"; then echo overlap-docker; return 0; fi
+    done
+    wn_hit=$(printf '%s\n' "$3" | while read -r r m; do
+        [ -n "$r" ] || continue
+        if overlap "$wn_real" "$r" || overlap "$wn_map" "$m"; then echo hit; break; fi
+    done)
+    [ -z "$wn_hit" ] || { echo overlap-own; return 0; }
+    return 0
+}
+
+# Turn a list of "real>mapped" words into the accepted lines in $RUN/nets.new and the refused
+# ones in $RUN/refused.new. The first network is never taken from the list: it is ours.
+choose() {
+    set -f
+    accepted="$LAN $ASSIGNED"
+    count=1
+    : > "$RUN/refused.new"
+    for pair in $1; do
+        real=${pair%%>*}; map=${pair#*>}
+        [ "$real" = "$LAN" ] && continue
+        if [ "$count" -ge "$MAX_NETS" ]; then code=too-many; else code=$(why_not "$real" "$map" "$accepted"); fi
+        if [ -z "$code" ]; then
+            accepted=$(printf '%s\n%s %s' "$accepted" "$real" "$map")
+            count=$((count + 1))
+        else
+            printf '%s=%s\n' "$pair" "$code" >> "$RUN/refused.new"
+        fi
+    done
+    set +f
+    printf '%s\n' "$accepted" > "$RUN/nets.new"
+}
+
+# Ask ProxyLink. On success leaves the wanted list in $RUN/want (one line of "real>mapped"
+# words) and returns 0. Anything else returns 1 and changes nothing. The answer is accepted
+# only when it is recognisably ours and its first network is the one we enrolled with, so an
+# empty or foreign page can never take networks away.
+ask() {
+    rm -f "$RUN/poll.out"
+    carrying=$(awk '{ printf "%s%s>%s", (NR > 1 ? " " : ""), $1, $2 }' "$RUN/nets" 2>/dev/null || true)
+    refused=$(tr '\n' ' ' < "$RUN/refused" 2>/dev/null || true)
+    ( curl --proto '=https' --tlsv1.2 -sS --max-time "$1" --max-filesize 2048 \
+        -A "proxylink-gateway/${PROXYLINK_GATEWAY_VERSION:-dev}" -H @"$RUN/auth" \
+        --data-urlencode "public_key=$PUBLIC_KEY" --data-urlencode "carrying=$carrying" --data-urlencode "refused=$refused" \
+        -o "$RUN/poll.out" -w '%{http_code}' --url "$POLL_URL" > "$RUN/poll.code" 2>/dev/null ) &
+    wait $! || true
+    ASK_CODE=$(cat "$RUN/poll.code" 2>/dev/null || true)
+    [ "$ASK_CODE" = "200" ] || return 1
+    # Only the first 4 KB are read at all, whatever arrived.
+    head -c 4096 "$RUN/poll.out" > "$RUN/poll.head" 2>/dev/null || return 1
+    grep -qx 'proxylink-networks=1' "$RUN/poll.head" 2>/dev/null || return 1
+    line=$(grep -Ex 'networks=[0-9./>]+( [0-9./>]+){0,31}' "$RUN/poll.head" 2>/dev/null | head -n 1) || return 1
+    line=${line#networks=}
+    [ "${line%% *}" = "$LAN>$ASSIGNED" ] || return 1
+    printf '%s\n' "$line" > "$RUN/want"
+    return 0
+}
+
+# ── 5. The firewall, BEFORE the tunnel exists ────────────────────────────────────────────
 # Our own chains, so Docker's rules in this namespace (its DNS) are left alone.
 #   forward: policy DROP; never to a Docker network; from the tunnel only to an address
-#            inside your network; back only as replies. Nothing else passes.
+#            inside a network this gateway carries; back only as replies FROM that network.
+#            Nothing else passes.
 #   input:   nothing new from the tunnel reaches the container itself.
 fw() { iptables -w 5 "$@" 2>"$RUN/fw.err" || idle "the firewall rule '$*' was refused: $(head -n 1 "$RUN/fw.err" | tr -cd '[:alnum:] .,:()_/-' | cut -c1-120). This host's kernel may lack what ProxyLink needs (iptables NETMAP, conntrack)."; }
 chain() { iptables -w 5 ${3:+-t "$3"} -N "$1" 2>/dev/null || true; fw ${3:+-t "$3"} -F "$1"; iptables -w 5 ${3:+-t "$3"} -C "$2" -j "$1" 2>/dev/null || fw ${3:+-t "$3"} -I "$2" 1 -j "$1"; }
 
+# Replace the rules of our three chains with the ones for the networks in file $1, each
+# table in one step (iptables-restore). The forward chain goes first, so a network that was
+# taken away stops forwarding before anything else changes; and replies are accepted per
+# network, so taking one away also ends what was already open to it. Returns 1 when the
+# kernel refused, and the chains are then as they were (or, at worst, forward without its map,
+# which forwards nothing).
+apply_rules() {
+    {
+        echo '*filter'; echo ':PROXYLINK-FWD - [0:0]'
+        for net in $LOCAL_NETS; do echo "-A PROXYLINK-FWD -d $net -j DROP"; done
+        while read -r real map; do
+            [ -n "$real" ] || continue
+            echo "-A PROXYLINK-FWD -i $WG -o $OUT_IF -d $real -j ACCEPT"
+            echo "-A PROXYLINK-FWD -i $OUT_IF -o $WG -s $real -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
+        done < "$1"
+        # An error message about one of those connections may come from a router on the way.
+        echo "-A PROXYLINK-FWD -i $OUT_IF -o $WG -p icmp -m conntrack --ctstate RELATED -j ACCEPT"
+        echo '-A PROXYLINK-FWD -j DROP'; echo 'COMMIT'
+    } > "$RUN/filter.rules"
+    {
+        echo '*nat'; echo ':PROXYLINK-PRE - [0:0]'; echo ':PROXYLINK-POST - [0:0]'
+        while read -r real map; do
+            [ -n "$real" ] || continue
+            # ProxyLink addresses your devices inside a range of its own; this maps each
+            # address to the same position in your real network.
+            echo "-A PROXYLINK-PRE -i $WG -d $map -j NETMAP --to $real"
+            # Your devices see the traffic as coming from this container, so they answer to it.
+            echo "-A PROXYLINK-POST -o $OUT_IF -d $real -j MASQUERADE"
+        done < "$1"
+        echo 'COMMIT'
+    } > "$RUN/nat.rules"
+    iptables-restore -w 5 --noflush < "$RUN/filter.rules" 2>"$RUN/fw.err" || return 1
+    iptables-restore -w 5 --noflush < "$RUN/nat.rules" 2>"$RUN/fw.err" || return 1
+    return 0
+}
+
+# What to start with: the first network, plus (agent on) what ProxyLink says now, or, when it
+# cannot be reached, what this gateway carried last time.
+printf '%s %s\n' "$LAN" "$ASSIGNED" > "$RUN/nets.new"
+: > "$RUN/refused.new"
+if [ "$AGENT" = "on" ]; then
+    : > "$RUN/nets"; : > "$RUN/refused"
+    if ask 10; then
+        choose "$(cat "$RUN/want")"
+    elif [ -s "$DATA/networks.env" ]; then
+        # Our own file, and still input: only its shape is trusted, every network is checked again.
+        saved=$(grep -Ex '[0-9./]+ [0-9./]+' "$DATA/networks.env" 2>/dev/null | awk '{ printf "%s%s>%s", (NR > 1 ? " " : ""), $1, $2 }' || true)
+        choose "$saved"
+        log "ProxyLink could not be asked yet; starting with the networks this gateway carried last time."
+    fi
+fi
+
 fw -P FORWARD DROP
 chain PROXYLINK-FWD FORWARD
-for net in $LOCAL_NETS; do fw -A PROXYLINK-FWD -d "$net" -j DROP; done
-fw -A PROXYLINK-FWD -i "$WG" -o "$OUT_IF" -d "$LAN" -j ACCEPT
-fw -A PROXYLINK-FWD -i "$OUT_IF" -o "$WG" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 fw -A PROXYLINK-FWD -j DROP
-
 chain PROXYLINK-IN INPUT
 fw -A PROXYLINK-IN -i "$WG" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 fw -A PROXYLINK-IN -i "$WG" -j DROP
-
-# ProxyLink addresses your devices inside a range of its own ($ASSIGNED); this maps each
-# address to the same position in your real network ($LAN).
 chain PROXYLINK-PRE PREROUTING nat
-fw -t nat -A PROXYLINK-PRE -i "$WG" -d "$ASSIGNED" -j NETMAP --to "$LAN"
-# Your devices see the traffic as coming from this container, so they answer to it.
 chain PROXYLINK-POST POSTROUTING nat
-fw -t nat -A PROXYLINK-POST -o "$OUT_IF" -d "$LAN" -j MASQUERADE
 
-# ── 5. The tunnel ────────────────────────────────────────────────────────────────────────
+if ! apply_rules "$RUN/nets.new"; then
+    # With more than the first network: fall back to the first alone before giving up.
+    printf '%s %s\n' "$LAN" "$ASSIGNED" > "$RUN/nets.new"
+    apply_rules "$RUN/nets.new" \
+        || idle "the firewall rules were refused: $(head -n 1 "$RUN/fw.err" | tr -cd '[:alnum:] .,:()_/-' | cut -c1-120). This host's kernel may lack what ProxyLink needs (iptables NETMAP, conntrack)."
+fi
+mv "$RUN/nets.new" "$RUN/nets"; mv "$RUN/refused.new" "$RUN/refused"
+[ "$AGENT" = "on" ] && { cp "$RUN/nets" "$DATA/networks.env.tmp" 2>/dev/null && mv "$DATA/networks.env.tmp" "$DATA/networks.env" 2>/dev/null || true; }
+
+# ── 6. The tunnel ────────────────────────────────────────────────────────────────────────
 ip link add "$WG" type wireguard 2>"$RUN/wg.err" && : > "$RUN/made-tunnel" \
     || idle "this host's kernel has no WireGuard, or the container may not use it (it needs cap_add: NET_ADMIN). $(head -n 1 "$RUN/wg.err" 2>/dev/null | tr -cd '[:alnum:] .,:()_-' | cut -c1-120)"
 # Keys are read from their files; no address is given yet, so nothing here depends on DNS.
@@ -233,14 +385,25 @@ wg set "$WG" private-key "$DATA/private.key" peer "$SERVER_KEY" preshared-key "$
 ip -4 addr add "$VPN_IP/16" dev "$WG" 2>"$RUN/wg.err" && ip link set mtu 1420 up dev "$WG" 2>>"$RUN/wg.err" \
     || idle "the tunnel interface could not be brought up. $(head -n 1 "$RUN/wg.err" 2>/dev/null | tr -cd '[:alnum:] .,:()_-' | cut -c1-120)"
 
-log "ready. Gateway $VPN_IP forwards to $LAN only; connecting to ProxyLink."
+carried() { awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $1 }' "$RUN/nets"; }
+if [ "$AGENT" = "on" ]; then
+    log "ready. Gateway $VPN_IP forwards to $(carried) only; the agent asks ProxyLink which networks it carries, and runs nothing. Connecting to ProxyLink."
+else
+    log "ready. Gateway $VPN_IP forwards to $LAN only; connecting to ProxyLink."
+fi
 
-# ── 6. Stay up ───────────────────────────────────────────────────────────────────────────
+# ── 7. Stay up ───────────────────────────────────────────────────────────────────────────
 # ProxyLink's address is a NAME. WireGuard keeps the number it was given, so it is told again
 # whenever the tunnel is quiet: at the start (also when DNS was not ready yet), after an
 # outage, and if ProxyLink's address moves. A failed lookup is simply tried again.
+#
+# With the agent on, every second round (a minute) it asks which networks it carries. A
+# changed list is checked and applied; a failed question, a refused rule or an answer that is
+# not recognisably ProxyLink's changes NOTHING: the gateway keeps what it has.
 said_ok=0
 quiet=0
+round=0
+wait_rounds=0
 while :; do
     last=$(wg show "$WG" latest-handshakes 2>/dev/null | awk '{ print $2; exit }')
     now=$(date +%s)
@@ -251,6 +414,50 @@ while :; do
         timeout 20 wg set "$WG" peer "$SERVER_KEY" endpoint "$ENDPOINT" 2>/dev/null || true
         quiet=$((quiet + 1))
         [ "$quiet" -eq 7 ] && { log "no answer from ProxyLink for 3 minutes. Check this host's internet connection; if this gateway was removed in ProxyLink, stop this container."; said_ok=0; }
+    fi
+
+    round=$((round + 1))
+    if [ "$AGENT" = "on" ] && [ $((round % 2)) -eq 0 ]; then
+        if [ "$wait_rounds" -gt 0 ]; then
+            wait_rounds=$((wait_rounds - 1))
+        elif ask 15; then
+            # The Docker networks are read again: one may have been attached since the start.
+            # Read empty (it cannot be), the old answer is kept: the check must not go blind.
+            nets_now=$(ip -4 -o addr show scope global 2>/dev/null | awk -v wg="$WG" '$2 != wg { print $4 }') || nets_now=
+            [ -n "$nets_now" ] && LOCAL_NETS=$nets_now
+            choose "$(cat "$RUN/want")"
+            if cmp -s "$RUN/nets.new" "$RUN/nets"; then
+                rm -f "$RUN/nets.failed"
+            elif cmp -s "$RUN/nets.new" "$RUN/nets.failed" 2>/dev/null; then
+                # The same list the kernel refused a minute ago: not tried, and not said, again.
+                awk 'NR == FNR { have[$1] = 1; next } !($1 in have) { printf "%s>%s=rules\n", $1, $2 }' "$RUN/nets" "$RUN/nets.new" >> "$RUN/refused.new" 2>/dev/null || true
+            elif apply_rules "$RUN/nets.new"; then
+                rm -f "$RUN/nets.failed"
+                mv "$RUN/nets.new" "$RUN/nets"
+                cp "$RUN/nets" "$DATA/networks.env.tmp" 2>/dev/null && mv "$DATA/networks.env.tmp" "$DATA/networks.env" 2>/dev/null \
+                    || log "the list of networks could not be saved in /data; it is applied, and will be asked again after a restart."
+                log "networks changed. This gateway now forwards to $(carried) only."
+                changed=1
+            else
+                # The kernel refused: put back what was there, and say which networks are not carried.
+                cp "$RUN/nets.new" "$RUN/nets.failed" 2>/dev/null || true
+                apply_rules "$RUN/nets" || true
+                awk 'NR == FNR { have[$1] = 1; next } !($1 in have) { printf "%s>%s=rules\n", $1, $2 }' "$RUN/nets" "$RUN/nets.new" >> "$RUN/refused.new" 2>/dev/null || true
+                log "the rules for a changed list of networks were refused: $(head -n 1 "$RUN/fw.err" 2>/dev/null | tr -cd '[:alnum:] .,:()_/-' | cut -c1-120). Nothing was changed."
+            fi
+            if ! cmp -s "$RUN/refused.new" "$RUN/refused"; then
+                [ -s "$RUN/refused.new" ] && log "not carried, and why: $(tr '\n' ' ' < "$RUN/refused.new" | tr -cd '[:alnum:] .>=/-' | cut -c1-300)"
+                mv "$RUN/refused.new" "$RUN/refused"
+                changed=1
+            fi
+            # Tell ProxyLink at once what is carried now, so its page does not wait a minute to say so.
+            if [ "${changed:-0}" = "1" ]; then changed=0; ask 15 || true; fi
+        elif [ "${ASK_CODE:-}" = "404" ] || [ "${ASK_CODE:-}" = "429" ]; then
+            # Not known there (removed in ProxyLink?) or asked too often: ask again in ten minutes.
+            [ "${told_wait:-}" = "$ASK_CODE" ] || log "ProxyLink answered ${ASK_CODE} to the question about networks (404: this gateway is not known there, was it removed? 429: asked too often). Keeping the networks it has; asking again every ten minutes."
+            told_wait=$ASK_CODE
+            wait_rounds=10
+        fi
     fi
     nap 30
 done
