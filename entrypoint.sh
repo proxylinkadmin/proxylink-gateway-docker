@@ -135,7 +135,9 @@ if [ ! -s "$DATA/enrolled.env" ]; then
             | curl --proto '=https' --tlsv1.2 -sS --max-time 25 --max-filesize 4096 \
                 -A "proxylink-gateway/${PROXYLINK_GATEWAY_VERSION:-dev}" \
                 -o "$RUN/enrol.out" -w '%{http_code}' --data-binary @- --url "$URL/enrol" 2> "$RUN/enrol.err") || code=000
-        why=$(sed -n 's/^error=//p' "$RUN/enrol.out" 2>/dev/null | head -n 1 | tr -cd '[:alnum:] ,;()_-' | cut -c1-160)
+        # ProxyLink's sentence, with nothing in it that could read as an address: no dots. A
+        # full stop between two sentences becomes "; " first, or they ran together in the log.
+        why=$(sed -n 's/^error=//p' "$RUN/enrol.out" 2>/dev/null | head -n 1 | sed 's/\. \{1,\}/; /g; s/\.$//' | tr -cd '[:alnum:] ,;()_-' | cut -c1-160)
         case "$code" in
             200|201) break ;;
             403|404|409|410|422)
